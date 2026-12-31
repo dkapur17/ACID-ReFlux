@@ -97,6 +97,15 @@ class DDPM(BaseMethod):
         # Reshape to (batch_size, 1, 1, 1) for broadcasting with images
         return out.reshape(batch_size, *((1,) * (len(x_shape) - 1)))
 
+    def _extract_alpha_bar_prev(self, t_prev: torch.Tensor, x_shape: tuple[int, ...]) -> torch.Tensor:
+        """
+        Like _extract(self.alphas_cumprod, t_prev, x_shape), but t_prev = -1 stands for
+        the clean image (alpha_bar = 1), the target of the final denoising step.
+        """
+        alpha_bar = self._extract(self.alphas_cumprod, t_prev.clamp(min=0), x_shape)
+        is_final = (t_prev < 0).reshape(alpha_bar.shape)
+        return torch.where(is_final, torch.ones_like(alpha_bar), alpha_bar)
+
     # =========================================================================
     # Forward process
     # =========================================================================
@@ -222,7 +231,7 @@ class DDPM(BaseMethod):
 
         # Compute posterior coefficients on the fly for arbitrary t -> t_prev
         alpha_bar_t = self._extract(self.alphas_cumprod, t, x_t.shape)
-        alpha_bar_prev = self._extract(self.alphas_cumprod, t_prev, x_t.shape)
+        alpha_bar_prev = self._extract_alpha_bar_prev(t_prev, x_t.shape)
 
         # Effective beta for the t -> t_prev transition
         beta_tilde = 1.0 - alpha_bar_t / alpha_bar_prev
@@ -271,8 +280,9 @@ class DDPM(BaseMethod):
 
         # Index into alphas_cumprod directly at t_prev (not the shifted "prev" buffer)
         # This correctly handles arbitrary step sizes, not just t -> t-1
-        sqrt_alpha_bar_prev = self._extract(self.sqrt_alphas_cumprod, t_prev, x_0_pred.shape)
-        sqrt_one_minus_alpha_bar_prev = self._extract(self.sqrt_one_minus_alphas_cumprod, t_prev, x_0_pred.shape)
+        alpha_bar_prev = self._extract_alpha_bar_prev(t_prev, x_0_pred.shape)
+        sqrt_alpha_bar_prev = torch.sqrt(alpha_bar_prev)
+        sqrt_one_minus_alpha_bar_prev = torch.sqrt(1.0 - alpha_bar_prev)
 
         # DDIM deterministic update: x_{t_prev} = sqrt(α̅_{t_prev}) * x̂_0 + sqrt(1 - α̅_{t_prev}) * ε
         return sqrt_alpha_bar_prev * x_0_pred + sqrt_one_minus_alpha_bar_prev * epsilon
@@ -320,8 +330,9 @@ class DDPM(BaseMethod):
         else:
             timesteps = torch.arange(self.num_timesteps - 1, -1, -1, dtype=torch.long, device=device)
 
-        # For each timestep, compute the "previous" timestep it transitions to
-        timesteps_prev = torch.cat([timesteps[1:], torch.tensor([0], dtype=torch.long, device=device)])
+        # For each timestep, compute the "previous" timestep it transitions to.
+        # The last step goes from t=0 to the clean image, marked as t_prev = -1.
+        timesteps_prev = torch.cat([timesteps[1:], torch.tensor([-1], dtype=torch.long, device=device)])
 
         trajectory = []
         if return_trajectory:
